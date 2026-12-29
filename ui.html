@@ -1980,6 +1980,10 @@ body{background:var(--bg);color:var(--text);font-family:system-ui,sans-serif;fon
         Eingänge in die Master-Pipeline. <b style="color:var(--yellow)">⚠ Pipeline-Neustart nach Änderungen.</b>
       </div>
       <div id="live-src-list" style="display:flex;flex-direction:column;gap:6px;margin-bottom:10px"></div>
+      <div style="margin-bottom:8px">
+        <button class="btn" style="font-size:10px" onclick="dlShowCards()">🎛 DeckLink-Karten prüfen</button>
+        <div id="dl-cards" style="margin-top:6px;font-size:10px;line-height:1.6"></div>
+      </div>
       <!-- Type picker -->
       <div style="margin-bottom:6px">
         <div style="font-size:9px;color:var(--dim);margin-bottom:5px;font-weight:600;text-transform:uppercase;letter-spacing:.06em">Quelle hinzufügen:</div>
@@ -3713,7 +3717,7 @@ async function discoverDevices(){
       :`<div class="sw-btn" onclick="switchDevice(${i})"><span class="sw-icon">${d.type==='decklink'?'🎥':d.type==='v4l2'?'📷':'🌐'}</span><span class="sw-label">${d.name}</span><span class="sw-sub">${d.type}</span></div>`
   ).join('');
 }
-async function switchDevice(i){const d=_devices[i];if(!d) return;const r=await api('POST','/api/switch/device',{device:d});showToast(r?.ok?'Live: '+d.name:'Fehler: '+(r?.error||'?'));}
+async function switchDevice(i){const d=_devices[i];if(!d) return;showToast(d.name+': zum Schalten unter Einstellungen → Live-Quellen anlegen');}
 async function addDeviceConfigDialog(i){const d=_devices[i];if(!d) return;const url=await _prompt('URL:');if(!url) return;d.url=url;d.gstSrc=d.type==='bmd-ip'?`rtspsrc location=${url}`:`ndisrc ndi-name="${url}"`;discoverDevices();}
 
 // ── Players ───────────────────────────────────────────────────────────────
@@ -5590,7 +5594,7 @@ document.addEventListener('keydown',async ev=>{
   for (const ls of (S.config?.liveSources||[])) {
     if (_matchShortcut(ev, `sw-live-${ls.id}`)) {
       ev.preventDefault();
-      api('POST','/api/switch/source',{sourceId: ls.id}).catch(()=>{});
+      switchLive(ls.id);
       return;
     }
   }
@@ -6522,6 +6526,22 @@ function _gstSrcFromUri(uri){
   return `uridecodebin uri="${u}" name=dec dec. ! videoconvert`;
 }
 
+// Anschlüsse aller erkannten/konfigurierten DeckLink-Karten mit Belegung und Signal.
+async function dlShowCards(){
+  const box=document.getElementById('dl-cards'); if(!box) return;
+  box.textContent='Suche läuft …';
+  const r=await apiFetch('/api/decklink/cards?force=1'); const d=r?await r.json():null;
+  if(!d){box.textContent='⚠ Abfrage fehlgeschlagen';return;}
+  const state={ok:'🟢 Signal',['no-signal']:'🔴 kein Signal',broken:'🔴 defekt',unknown:'⚪ unbekannt',na:''};
+  const rows=d.ports.map(p=>{
+    const fmt=p.live.map(l=>`${state[l.state]||''}${l.format?` ${l.format.width}×${l.format.height}@${l.format.fps}${l.format.interlaced?'i':'p'}`:''}${l.error?' — '+_escHtml(l.error):''}`).join(', ');
+    const use=p.usedBy.map(u=>_escHtml(u.label)).join(', ')||'<span style="color:var(--dim)">frei</span>';
+    const warn=(p.conflict?' <b style="color:var(--yellow)">⚠ Doppelbelegung</b>':'')+(p.detected?'':' <b style="color:var(--yellow)">⚠ nicht erkannt</b>');
+    return `<div><b>Device ${p.device} ${p.dir==='in'?'Eingang':'Ausgang'}</b> ${_escHtml(p.name||'')}: ${use} ${fmt}${warn}</div>`;
+  }).join('');
+  box.innerHTML=(d.note?`<div style="color:var(--yellow)">⚠ ${_escHtml(d.note)}</div>`:'')+rows;
+}
+
 // DeckLink: auto-update gstSrc from device number + format selects
 function _liveDlUpdate(i){
   const devEl=document.getElementById(`dl-dev-${i}`);
@@ -6529,8 +6549,9 @@ function _liveDlUpdate(i){
   if(!devEl||!fmtEl) return;
   const devNum=devEl.value||'0';
   const fmt=fmtEl.value||'';
-  const fmtPart=fmt&&fmt!=='auto'?` video-format=${fmt}`:'';
-  const newSrc=`decklinkvideosrc device-number=${devNum}${fmtPart}`;
+  // Der Modus läuft allein über videoFormat (Server hängt mode= an) —
+  // "video-format" wäre das Pixelformat.
+  const newSrc=`decklinkvideosrc device-number=${devNum}`;
   _liveRows[i].gstSrc=newSrc;
   _liveRows[i].videoFormat=fmt;
   // Mirror device number to audio sources (DeckLink audio typically same device)
@@ -6545,7 +6566,10 @@ async function liveAddType(type){
   if(type==='decklink'){
     let added=0;
     try{
-      const r=await fetch('/api/devices').then(r=>r.json());
+      const resp=await fetch('/api/devices');
+      const scanNote=resp.headers.get('X-DeckLink-Scan');
+      if(scanNote) showToast('⚠ '+decodeURIComponent(scanNote));
+      const r=await resp.json();
       const devices=(Array.isArray(r)?r:r.devices||[]).filter(d=>d.type==='decklink');
       let busy=0;
       for(const d of devices){
@@ -6982,9 +7006,10 @@ function cfgFilterFormatBySink() {
 // für die Output-Gruppen.
 async function cfgDiscoverDecklinkSinks(silent){
   let sinks;
-  try { sinks = await fetch('/api/devices/sinks').then(r=>r.json()); }
+  let scanNote=null;
+  try { const resp = await fetch('/api/devices/sinks'); scanNote = resp.headers.get('X-DeckLink-Scan'); sinks = await resp.json(); }
   catch(e){ if(!silent) showToast('⚠ Discover fehlgeschlagen: '+e.message); return; }
-  if (!Array.isArray(sinks) || !sinks.length) { if(!silent) showToast('Keine DeckLink-Ausgänge gefunden'); return; }
+  if (!Array.isArray(sinks) || !sinks.length) { if(!silent) showToast(scanNote ? '⚠ '+decodeURIComponent(scanNote) : 'Keine DeckLink-Ausgänge gefunden'); return; }
 
   // Caps-Map aufbauen: videoSink-String → Set der unterstützten Formate
   _dlSinkFormatMap = {};

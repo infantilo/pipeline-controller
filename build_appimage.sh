@@ -224,6 +224,10 @@ APP_SRC="${APPDIR}/app"
 
 mkdir -p "$APP_BIN" "$APP_LIB" "$APP_GST" "$APP_GSTTOOLS" "$APP_SRC"
 
+BASE_APPS_DEB="gstreamer1.0-plugins-base-apps_1.20.1-1ubuntu0.11_amd64.deb"
+BASE_APPS_URL="http://archive.ubuntu.com/ubuntu/pool/main/g/gst-plugins-base1.0/${BASE_APPS_DEB}"
+BASE_APPS_SHA256="16ffba5ef02d12cb4e60ae433a92ba5368fb789c9ec57e2b6e2f257cc096283d"
+
 # ── 0. ABI-kritische Basis-Libs zuerst aus JAMMY_ROOT vorlegen ────────────────
 # copy_libs() überspringt Dateien, die bereits im Zielverzeichnis liegen — daher
 # müssen die Ziel-ABI-Versionen von libstdc++/libgcc/libatomic VOR dem
@@ -272,6 +276,15 @@ log "App-Quellen: ${SCRIPT_DIR}"
         --exclude='./gst_audio.log' \
         --exclude='./*.zip' \
         --exclude='./*.deb' \
+        --exclude='./*.pem' \
+        --exclude='./users.json' \
+        --exclude='./settings.json.*' \
+        --exclude='./channels.json' \
+        --exclude='./channels' \
+        --exclude='./.claude' \
+        --exclude='./.supervisor-state.json' \
+        --exclude='./.decklink-restarts.json' \
+        --exclude='./third_party/gst-base-apps' \
         "${_CLEAN_EXCLUDES[@]}" \
         . \
     | tar --extract --directory="${APP_SRC}"
@@ -424,6 +437,34 @@ for _bin in ffmpeg ffprobe; do
     fi
 done
 
+# ── 5c. GStreamer-Werkzeuge (Kartenerkennung + DeckLink-Öffnungstest) ─────────
+# gst-device-monitor liegt in gstreamer1.0-plugins-base-apps; fehlt es im
+# Jammy-Baum, wird das Paket (sha256-gepinnt) gecacht und entpackt.
+GST_TOOLS_SRC="${JAMMY_ROOT}/usr/bin"
+[[ -d "$JAMMY_ROOT" ]] || GST_TOOLS_SRC="/usr/bin"
+for _bin in gst-launch-1.0 gst-inspect-1.0 gst-device-monitor-1.0; do
+    _src="${GST_TOOLS_SRC}/${_bin}"
+    if [[ ! -f "$_src" && "$_bin" == "gst-device-monitor-1.0" ]]; then
+        _deb="${SCRIPT_DIR}/third_party/gst-base-apps/${BASE_APPS_DEB}"
+        if [[ ! -f "$_deb" ]]; then
+            mkdir -p "$(dirname "$_deb")"
+            curl -fsSL -o "$_deb" "${BASE_APPS_URL}" || rm -f "$_deb"
+        fi
+        if [[ -f "$_deb" ]] && [[ "$(sha256sum "$_deb" | cut -d' ' -f1)" == "$BASE_APPS_SHA256" ]]; then
+            _tmpd="$(mktemp -d)"
+            dpkg -x "$_deb" "$_tmpd"
+            cp -a "${_tmpd}/usr/bin/${_bin}" "${APP_BIN}/${_bin}"
+            copy_libs "$APP_LIB" "${APP_BIN}/${_bin}"
+            rm -rf "$_tmpd"
+            continue
+        fi
+        warn "${_deb}: fehlt oder sha256 falsch"
+    fi
+    [[ -f "$_src" ]] || { echo "[build] FEHLER: ${_bin} nicht gefunden — ohne dieses Tool keine Kartenerkennung" >&2; exit 1; }
+    cp -aL "$_src" "${APP_BIN}/${_bin}"
+    copy_libs "$APP_LIB" "$_src"
+done
+
 # ── 6. gst-plugin-scanner ─────────────────────────────────────────────────────
 if [[ -f "$GST_SCANNER_SRC" ]]; then
     log "gst-plugin-scanner"
@@ -500,7 +541,8 @@ node -e "
 const fs = require('fs');
 const p = '${APP_SRC}/settings.json';
 const s = JSON.parse(fs.readFileSync(p, 'utf8'));
-['asRunDir','mediaDir','playlistsDir','grafixDir','httpsKey','httpsCert'].forEach(k => delete s[k]);
+['asRunDir','mediaDir','playlistsDir','grafixDir','httpsKey','httpsCert',
+ 'liveSources','extraOutputs','testRtsp','recordDir','backupMediaDirs'].forEach(k => delete s[k]);
 fs.writeFileSync(p, JSON.stringify(s, null, 2));
 " 2>/dev/null || { warn "Node konnte settings.json nicht bereinigen — manuelle Prüfung empfohlen"; }
 
@@ -647,9 +689,9 @@ ulimit -c unlimited 2>/dev/null || true
 # probieren muss — vermeidet unnötige gst-device-monitor-Scans und Log-Rauschen
 # auf Maschinen ohne diese Hardware.
 HW_DECKLINK_PRESENT=0
-if lsmod 2>/dev/null | grep -qi blackmagic; then
+if lsmod 2>/dev/null | grep -i blackmagic >/dev/null; then
     HW_DECKLINK_PRESENT=1
-elif command -v lspci &>/dev/null && lspci 2>/dev/null | grep -qi blackmagic; then
+elif command -v lspci &>/dev/null && lspci 2>/dev/null | grep -i blackmagic >/dev/null; then
     HW_DECKLINK_PRESENT=1
 fi
 export HW_DECKLINK_PRESENT
@@ -657,7 +699,7 @@ export HW_DECKLINK_PRESENT
 HW_NVIDIA_PRESENT=0
 if command -v nvidia-smi &>/dev/null && nvidia-smi -L &>/dev/null; then
     HW_NVIDIA_PRESENT=1
-elif command -v lspci &>/dev/null && lspci 2>/dev/null | grep -qi nvidia; then
+elif command -v lspci &>/dev/null && lspci 2>/dev/null | grep -i nvidia >/dev/null; then
     HW_NVIDIA_PRESENT=1
 fi
 export HW_NVIDIA_PRESENT

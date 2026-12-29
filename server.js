@@ -124,15 +124,23 @@ function _writablePath(relPath) {
 }
 
 const DeckLinkRecovery = require('./lib/DeckLinkRecovery');
+const { createScanner, normalizeDecklinkSrc, audioChannelEnum } = require('./lib/DeckLinkDetect');
+const MasterLifecycle = require('./lib/MasterLifecycle');
 const DeckLinkProbe    = require('./lib/DeckLinkProbe');
 
 /** DeckLink-Device-Nummer aus dem konfigurierten videoSink-String (Standard 0). */
+function _liveBlockReason(id) {
+  const a = master.getLiveAvailability(id);
+  return a === 'broken' ? 'DeckLink: Defekt — Platzhalter aktiv, Cut blockiert'
+    : a === 'no-signal' ? 'DeckLink: Kein Signal, Cut blockiert' : null;
+}
 function _dlDeviceNumber() {
   return parseInt((/device-number=(\d+)/.exec(masterOpts?.videoSink || '') || [])[1] || '0');
 }
 function _logProbe(findings, ctx) {
   for (const f of findings) log(`  DeckLink-${ctx}: ${f.msg}`, f.level === 'error' ? 'error' : f.level === 'warn' ? 'warn' : 'info', 'master');
 }
+const deckLinkScanner = createScanner();
 const PORT           = parseInt(process.env.PORT       || '3000');
 const IMAGES_DIR     = _writablePath('images');
 const CHANNELBRANDING_DIR = _writablePath('channelbranding');
@@ -147,13 +155,25 @@ const FPS            = parseInt(process.env.FPS    || '25');
 // ── Settings persistence ───────────────────────────────────────────────────────
 // Settings are loaded BEFORE path constants so user-configured paths can override env defaults.
 function loadSettings() {
-  try { if (fs.existsSync(SETTINGS_PATH)) return JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8')); } catch {}
+  try { if (fs.existsSync(SETTINGS_PATH)) return JSON.parse(fs.readFileSync(SETTINGS_PATH, 'utf8')); }
+  catch (e) {
+    // Nicht still verwerfen: der nächste saveSettings() würde alles überschreiben.
+    const bak = `${SETTINGS_PATH}.broken-${Date.now()}`;
+    try { fs.copyFileSync(SETTINGS_PATH, bak); } catch {}
+    console.error(`settings.json defekt (${e.message}) — Sicherung: ${bak}, starte mit Defaults`);
+  }
   return {};
 }
 function saveSettings(s) {
-  try { fs.writeFileSync(SETTINGS_PATH, JSON.stringify(s, null, 2)); } catch(e) { console.error('saveSettings:', e.message); }
+  try {
+    const tmp = `${SETTINGS_PATH}.tmp`;
+    fs.writeFileSync(tmp, JSON.stringify(s, null, 2));
+    fs.renameSync(tmp, SETTINGS_PATH);
+  } catch(e) { console.error('saveSettings:', e.message); }
 }
 const _settings = loadSettings();
+// Alte Konfigurationen heilen: video-format=<Modus> ist ungültig (siehe DeckLinkDetect).
+for (const ls of (_settings.liveSources || [])) if (ls.gstSrc) ls.gstSrc = normalizeDecklinkSrc(ls.gstSrc);
 
 // Crash-Resilienz (AppRun-Restart-Loop, siehe build_appimage.sh):
 //   0 = normal, 1 = Software-Decode/-Compositor, 2 = Pipeline nicht automatisch starten
@@ -1589,14 +1609,8 @@ function _rebuildMasterForLiveSources(why) {
   _liveSourceHealTimer = setTimeout(() => {
     _liveSourceHealTimer = null;
     (async () => {
-      // Niemals stop() aufrufen während ein Start-Vorgang noch läuft (masterStarted wird erst
-      // am Ende von ensureMaster() gesetzt) — das könnte die MasterPipeline-Instanz korrumpieren.
-      for (let i = 0; i < 40 && (_ensureMasterInflight || !masterStarted); i++) await new Promise(r => setTimeout(r, 250));
-      if (_ensureMasterInflight) { try { await _ensureMasterInflight; } catch {} }
       log(`Automatischer Rebuild (${why})…`, 'info', 'master');
-      masterStarted = false; await master.stop();
-      if (/decklinkvideosink/.test(masterOpts.videoSink || '')) await new Promise(r => setTimeout(r, 1500));
-      await ensureMaster();
+      await restartMaster({ auto: true, settleMs: 1500 });
       broadcast('state', getState());
     })().catch(e => log(`Automatischer Rebuild (${why}) fehlgeschlagen: ${e.message}`, 'error', 'master'));
   }, 2000);
@@ -1622,6 +1636,8 @@ function _scheduleLiveSourceRetry(id, message) {
     if (playlist?._running) { attempt(60000); return; }             // on-air → später
     _liveRetryAttempts[id] = n + 1;
     master.clearLiveSourceBroken(id);
+    delete _dlSignalStatus[id];
+    broadcast('decklink-signal', _dlSignalStatus);
     log(`Live-Quelle "${id}": automatischer Wiederversuch ${n + 1}/${LIVE_RETRY_DELAYS_MS.length}`, 'info', 'system');
     _rebuildMasterForLiveSources(`Wiederversuch Live-Quelle ${id}`);
     // Zähler zurücksetzen, wenn die Quelle 10 min lang nicht erneut ausfällt
@@ -1633,7 +1649,7 @@ function _scheduleLiveSourceRetry(id, message) {
 
 master.on('live-source-broken', d => {
   log(`⚠ Live-Quelle "${d.id}" ist defekt (${d.message}) — Kanal deaktiviert, Pipeline bleibt stabil. Hardware/Konfiguration prüfen und über die UI erneut versuchen.`, 'error', 'system');
-  _rebuildMasterForLiveSources('defekte Live-Quelle → Platzhalter');
+  if (d.rebuild !== false) _rebuildMasterForLiveSources('defekte Live-Quelle → Platzhalter');
   _scheduleLiveSourceRetry(d.id, d.message);
 });
 // Tatsächlich verhandeltes Video-Format (Auflösung/FPS/Interlace) der DeckLink-
@@ -2435,20 +2451,23 @@ function _arOnGrafik(action, id, template, source) {
 }
 
 // ── Master lifecycle ───────────────────────────────────────────────────────────
-let masterStarted = false;
-// Single-Flight: Watchdog, Live-Quellen-Rebuild und API-Aufrufe dürfen NIE gleichzeitig
-// einen Master-Start ausführen. Zwei parallele master.start() öffnen dasselbe DeckLink-Device
-// doppelt ("state change failed" an asink/vsink) und setzen master.pipeline mitten im Aufbau
-// auf null ("Cannot read properties of null (reading 'busPop')").
-let _ensureMasterInflight = null;
-function ensureMaster() {
-  if (_ensureMasterInflight) return _ensureMasterInflight;
-  _ensureMasterInflight = _ensureMasterImpl().finally(() => { _ensureMasterInflight = null; });
-  return _ensureMasterInflight;
-}
-async function _ensureMasterImpl() {
-  if (masterStarted && master.running) return true;
-  masterStarted = false;
+// Start/Stop/Restart laufen serialisiert über MasterLifecycle: zwei parallele
+// master.start() öffnen dasselbe DeckLink-Device doppelt, und ein stop() mitten im
+// Start setzt master.pipeline auf null.
+const masterLifecycle = new MasterLifecycle({
+  start:     isAborted => _startMasterImpl(isAborted),
+  stop:      () => master.stop(),
+  isRunning: () => master.running,
+  log:       (m, level = 'info') => log(m, level, 'master'),
+  autoRetry: SAFE_MODE < 2,
+});
+const ensureMaster  = () => masterLifecycle.ensure();
+const stopMaster    = () => masterLifecycle.stop();
+// Bei DeckLink-Video-Sink reißt ein Rebuild alle Karten-Kanäle auf einmal ab —
+// ohne kurze Pause verliert der Neustart das Rennen gegen die Treiber-Freigabe.
+const restartMaster = ({ auto = false, settleMs = 800 } = {}) =>
+  masterLifecycle.restart({ auto, settleMs: /decklinkvideosink/.test(masterOpts.videoSink || '') ? settleMs : 0 });
+async function _startMasterImpl(isAborted) {
 
   // Seeder starten: füllt interaudio-Kanäle mit Stille bevor Master startet.
   // Verhindert GStreamer-CRITICAL-Assertions durch leere interaudiosrc-Kanäle.
@@ -2484,16 +2503,27 @@ async function _ensureMasterImpl() {
   // steigendem Backoff sind risikolos — bei echtem Hardwaredefekt scheitert
   // der letzte Versuch genauso und die normale Fehlerbehandlung greift danach.
   const DECKLINK_RETRY_DELAYS_MS = [2000, 3000, 5000];
-  for (let i = 0; !ok && i < DECKLINK_RETRY_DELAYS_MS.length && /decklinkvideosink/.test(masterOpts.videoSink || ''); i++) {
+  for (let i = 0; !ok && !isAborted() && i < DECKLINK_RETRY_DELAYS_MS.length && /decklinkvideosink/.test(masterOpts.videoSink || ''); i++) {
     const delay = DECKLINK_RETRY_DELAYS_MS[i];
     log(`Master-Start fehlgeschlagen (DeckLink) — erneuter Versuch in ${delay / 1000}s (Karte evtl. noch nicht freigegeben)… [${i + 1}/${DECKLINK_RETRY_DELAYS_MS.length}]`, 'warn', 'master');
     await new Promise(r => setTimeout(r, delay));
+    if (isAborted()) break;
     ok = await master.start();
     if (ok) log(`Master-Pipeline im ${i + 2}. Versuch erfolgreich gestartet ✓`, 'info', 'master');
   }
 
+  // Eine nicht erreichbare Capture-Karte darf den Playout-Start nicht verhindern:
+  // Eingänge einzeln prüfen, defekte durch Platzhalter ersetzen, einmal neu starten.
+  if (!ok && !isAborted()) {
+    const marked = await master.isolateUnopenableSources(dn => DeckLinkProbe.probeInput(dn));
+    if (marked.length) {
+      log(`Master-Start: DeckLink-Quelle(n) ${marked.join(', ')} nicht erreichbar — Neustart mit Platzhalter`, 'warn', 'master');
+      ok = await master.start();
+    }
+  }
+  if (isAborted()) return false;
+
   if (ok) {
-    masterStarted = true;
     grafixEngine.masterPipeline = master;
     log('Master-Pipeline gestartet ✓', 'info', 'master');
     broadcast('state', getState());
@@ -2521,7 +2551,7 @@ async function _ensureMasterImpl() {
       try {
         const pf = DeckLinkProbe.passive();
         _logProbe(pf.findings, 'Diagnose');
-        const ao = await DeckLinkProbe.activeOpen({ deviceNumber: _dlDeviceNumber() });
+        const ao = await DeckLinkProbe.activeOpen({ deviceNumber: _dlDeviceNumber(), mode: (/\bmode=([\w-]+)/.exec(masterOpts.videoSink || '') || [])[1] });
         log(`  DeckLink-Diagnose: isolierter Öffnungstest (Device ${_dlDeviceNumber()}) ${ao.ok ? 'ERFOLGREICH — Karte ist frei, Problem liegt im Master-Pipeline-Aufbau/Handle dieses Prozesses' : 'FEHLGESCHLAGEN (schlägt er auch fehl, hält ggf. dieser Prozess selbst den Handle)'}`, ao.ok ? 'info' : 'warn', 'master');
         for (const l of ao.lines) log(`    ${l}`, 'warn', 'master');
       } catch (e) { log(`DeckLink-Diagnose Fehler: ${e.message}`, 'debug', 'master'); }
@@ -2543,6 +2573,12 @@ async function _ensureMasterImpl() {
     }
   }
   return ok;
+}
+
+/** Pfad einer Playlist; null wenn der Name aus PLAYLISTS_DIR ausbrechen würde. */
+function _playlistPath(name) {
+  if (typeof name !== 'string' || !name || /[\/\\\0]/.test(name)) return null;
+  return path.join(PLAYLISTS_DIR, name + '.json');
 }
 
 // ── HTTP helpers ───────────────────────────────────────────────────────────────
@@ -2784,7 +2820,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
   // Master
   if (meth === 'POST' && p === '/api/master/start') return json(res, { ok: await ensureMaster(), running: master.running });
   if (meth === 'POST' && p === '/api/master/stop')  {
-    masterStarted = false; await master.stop();
+    await stopMaster();
     grafixEngine.masterPipeline = null;
     broadcast('state', getState());
     return json(res, { ok: true });
@@ -2793,7 +2829,12 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
   // Switch
   if (meth === 'POST' && p === '/api/switch') {
     const b = await parseBody(req);
-    master.switchTo(parseInt(b.pad ?? b.source ?? 2));
+    const pad = parseInt(b.pad ?? b.source ?? 2);
+    // Auch der direkte Pad-Switch darf die Sperre für Live-Quellen nicht umgehen.
+    const live = pad >= master.padLiveBase ? (_settings.liveSources || [])[pad - master.padLiveBase] : null;
+    const blocked = live && _liveBlockReason(live.id);
+    if (blocked) return json(res, { ok: false, error: blocked });
+    master.switchTo(pad);
     return json(res, { ok: true });
   }
 
@@ -2804,21 +2845,13 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     await ensureMaster();
     const ls = (_settings.liveSources || []).find(l => l.id === b.id);
     if (!ls) return json(res, { ok: false, error: 'Live-Quelle nicht gefunden' });
-    // DeckLink-Verfügbarkeit hart erzwingen — Defekt (Platzhalter aktiv) UND "kein
-    // Signal" blockieren den manuellen Cut gleichermaßen. Muss serverseitig geprüft
-    // werden, nicht nur im Switcher-UI (Client-Sperre in ui.html switchLive() ist
-    // nur UX-Komfort — StreamDeck & andere Aufrufer gehen direkt gegen diese Route).
-    if (/decklink/i.test(ls.gstSrc || '')) {
-      if (master.isLiveSourceBroken(ls.id)) {
-        return json(res, { ok: false, error: 'DeckLink: Defekt — Platzhalter aktiv, Cut blockiert' });
-      }
-      if (master.getLiveSignalStatus(ls.id) === false) {
-        return json(res, { ok: false, error: 'DeckLink: Kein Signal, Cut blockiert' });
-      }
-    }
+    // DeckLink-Verfügbarkeit hart erzwingen (serverseitig — StreamDeck & andere
+    // Aufrufer gehen direkt gegen diese Route).
+    const blocked = _liveBlockReason(ls.id);
+    if (blocked) return json(res, { ok: false, error: blocked });
     const pad = master.padForLiveSource(ls.id);
     if (pad < 0) return json(res, { ok: false, error: 'Kein Pad für diese Live-Quelle' });
-    try { await master.startLiveFeeder(ls); } catch (e) { return json(res, { ok: false, error: e.message }); }
+    if (!await master.startLiveFeeder(ls)) return json(res, { ok: false, error: 'Live-Quelle konnte nicht gestartet werden — siehe Server-Log' });
     master.switchTo(pad);
     return json(res, { ok: true, pad });
   }
@@ -3264,8 +3297,8 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
   if (meth === 'POST' && p === '/api/playlists/load') {
     const sess = _requireAuth(req, res, ['editor']); if (sess === false) return;
     const b = await parseBody(req);
-    const fp = path.join(PLAYLISTS_DIR, b.name+'.json');
-    if (!fs.existsSync(fp)) return json(res, { ok: false, error: 'not found' }, 404);
+    const fp = _playlistPath(b.name);
+    if (!fp || !fs.existsSync(fp)) return json(res, { ok: false, error: 'not found' }, 404);
     const data = JSON.parse(fs.readFileSync(fp, 'utf8'));
     const events = data.events || data || [];
     if (b.apply) { playlist.set(events); log(`Playlist angewandt: ${b.name}`, 'info', 'system'); _userLog(sess,'playlist.load',b.name); }
@@ -3274,8 +3307,8 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
   if (meth === 'POST' && p === '/api/playlists/append') {
     const sess = _requireAuth(req, res, ['editor']); if (sess === false) return;
     const b = await parseBody(req);
-    const fp = path.join(PLAYLISTS_DIR, (b.name||'')+'.json');
-    if (!fs.existsSync(fp)) return json(res, { ok: false, error: 'Not found' });
+    const fp = _playlistPath(b.name);
+    if (!fp || !fs.existsSync(fp)) return json(res, { ok: false, error: 'Not found' });
     const incoming = (JSON.parse(fs.readFileSync(fp, 'utf8')).events||[]).map(ev => ({ ...ev, id: genId() }));
     playlist.set([...playlist.playlist, ...incoming]);
     _userLog(sess, 'playlist.append', b.name);
@@ -3284,7 +3317,8 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
   if (meth === 'DELETE' && p.startsWith('/api/playlists/')) {
     const sess = _requireAuth(req, res, ['editor']); if (sess === false) return;
     const name = decodeURIComponent(p.slice('/api/playlists/'.length));
-    const fp = path.join(PLAYLISTS_DIR, name+'.json');
+    const fp = _playlistPath(name);
+    if (!fp) return json(res, { ok: false, error: 'Ungültiger Name' }, 400);
     if (fs.existsSync(fp)) { fs.unlinkSync(fp); log(`Playlist gelöscht: ${name}`, 'info', 'system'); _userLog(sess,'playlist.delete',name); }
     return json(res, { ok: true });
   }
@@ -3391,7 +3425,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     const _before = { videoSink: _settings.videoSink };
     masterOpts.videoSink = b.sink; _settings.videoSink = b.sink; saveSettings(_settings);
     _logConfigDiff(req, 'videosink', _before, _settings, ['videoSink']);
-    await master.stop(); await ensureMaster(); return json(res, { ok: true, sink: b.sink });
+    await restartMaster(); return json(res, { ok: true, sink: b.sink });
   }
   // DeckLink interlaced Output (1080i50 statt 1080p25/50) — Setting + ggf. Mode-Umschaltung
   if (meth === 'POST' && p === '/api/config/decklink-interlaced') {
@@ -3408,7 +3442,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
         masterOpts.videoSink = masterOpts.videoSink.replace(/\bmode=[\w-]+/, `mode=${dlMode}`);
         _settings.videoSink  = masterOpts.videoSink;
         saveSettings(_settings);
-        masterStarted = false; await master.stop(); await ensureMaster();
+        await restartMaster();
       }
     }
     return json(res, { ok: true, enabled: !!_settings.decklinkOutputInterlaced, videoSink: masterOpts.videoSink || null });
@@ -3418,7 +3452,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     const _before = { audioSink: _settings.audioSink };
     masterOpts.audioSink = b.sink; _settings.audioSink = b.sink; saveSettings(_settings);
     _logConfigDiff(req, 'audiosink', _before, _settings, ['audioSink']);
-    masterStarted = false; await master.stop(); await ensureMaster();
+    await restartMaster();
     return json(res, { ok: true, sink: b.sink });
   }
   if (meth === 'POST' && p === '/api/config/format') {
@@ -3431,8 +3465,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     _logConfigDiff(req, 'format', _before, _settings, ['width','height','fps']);
     // GrafixEngine auf neue Auflösung bringen bevor Master neu startet
     grafixEngine.setFormat(masterOpts.width, masterOpts.height, masterOpts.fps).catch(() => {});
-    masterStarted = false; await master.stop();
-    return json(res, { ok: await ensureMaster(), config: (({ debugger: _dbg, ...rest }) => rest)(masterOpts) });
+        return json(res, { ok: await restartMaster(), config: (({ debugger: _dbg, ...rest }) => rest)(masterOpts) });
   }
   if (meth === 'POST' && p === '/api/config/conversion') {
     const b = await parseBody(req);
@@ -3449,8 +3482,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     if (b.frameRateConversion !== undefined && FRC_MODES.includes(b.frameRateConversion)) { masterOpts.frameRateConversion = b.frameRateConversion; _settings.frameRateConversion = b.frameRateConversion; }
     saveSettings(_settings);
     _logConfigDiff(req, 'conversion', _before, _settings, ['scaleMode','scaleMethod','deinterlaceMode','frameRateConversion']);
-    masterStarted = false; await master.stop();
-    return json(res, { ok: await ensureMaster(), config: { scaleMode: masterOpts.scaleMode, scaleMethod: masterOpts.scaleMethod, deinterlaceMode: masterOpts.deinterlaceMode, frameRateConversion: masterOpts.frameRateConversion, avvideofilterAvailable: isAvVideoFilterAvailable() } });
+        return json(res, { ok: await restartMaster(), config: { scaleMode: masterOpts.scaleMode, scaleMethod: masterOpts.scaleMethod, deinterlaceMode: masterOpts.deinterlaceMode, frameRateConversion: masterOpts.frameRateConversion, avvideofilterAvailable: isAvVideoFilterAvailable() } });
   }
   if (meth === 'POST' && p === '/api/config/numplayers') {
     const b = await parseBody(req);
@@ -3516,7 +3548,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     _logConfigDiff(req, 'idle', _before, _settings, ['idleSource','idleImagePath']);
     // Neustart damit Idle-Bild / -Quelle sofort wirksam wird
     if (!playlist.running) {
-      masterStarted = false; await master.stop(); await ensureMaster();
+      await restartMaster();
     } else {
       // Playlist läuft: nur isel umschalten auf neuen Idle wenn gerade Idle aktiv
       const N = _slotIds.length;
@@ -3822,10 +3854,11 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
   // schon beim Konfigurieren sieht statt erst beim Absturz.
   function _decklinkDeviceUsage() {
     const usage = new Map(); // deviceNumber → [{role, label, refId}]
+    // dir: Ein- und Ausgang derselben Duplex-Karte sind getrennte Anschlüsse.
     const add = (dn, role, label, refId) => {
       if (!Number.isInteger(dn) || dn < 0) return;
       if (!usage.has(dn)) usage.set(dn, []);
-      usage.get(dn).push({ role, label, refId: refId ?? null });
+      usage.get(dn).push({ role, label, refId: refId ?? null, dir: role.startsWith('live-source') ? 'in' : 'out' });
     };
     const dnFrom = str => { const m = /device-number=(\d+)/.exec(str || ''); return m ? parseInt(m[1]) : null; };
 
@@ -3836,10 +3869,9 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     if (asDn != null) add(asDn, 'pgm-audio', 'PGM-Audio-Ausgang');
 
     for (const g of (audioGroupConfig?.groups || [])) {
-      if (g.sink?.type === 'decklink') {
-        const dn = parseInt(g.sink.device);
-        if (Number.isInteger(dn)) add(dn, 'audio-group', `Audio-Gruppe "${g.id}"`, `audio-group:${g.id}`);
-      }
+      // Real ist sink.type der String "decklink-out-<N>" (siehe AudioRouter._buildSink).
+      const m = /^decklink-out-(\d+)$/.exec(g.sink?.type || '');
+      if (m) add(+m[1], 'audio-group', `Audio-Gruppe "${g.id}"`, `audio-group:${g.id}`);
     }
 
     for (const ls of (_settings.liveSources || [])) {
@@ -3869,38 +3901,23 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
       .forEach((dev,i) => devices.push({ id:`v4l2-${i}`, type:'v4l2', path:dev, name:dev, gstSrc:`v4l2src device=${dev}` })); } catch {}
 
     // DeckLink (Blackmagic) — uncompressed hardware sources, no decodebin required.
-    // Skip the (slow, up to 5s) device-monitor scan entirely if AppRun's startup
-    // hardware-check already determined no DeckLink card is present.
-    try {
-      if (process.env.HW_DECKLINK_PRESENT === '0') throw new Error('no decklink hw');
-      const dlRaw = execSync('gst-device-monitor-1.0 Video/Source 2>/dev/null', { timeout: 5000 }).toString();
-      let devNum = 0;
-      for (const block of dlRaw.split(/(?=Device found:)/)) {
-        const nameMatch = block.match(/name\s*:\s*(.+)/);
-        const name = nameMatch?.[1]?.trim() || '';
-        if (!/decklink|blackmagic/i.test(name)) continue;
-        // Prefer explicit device-number from properties, else use enumeration order
-        const numMatch = block.match(/device[.\-](?:number|path)\s*[=:]\s*(\d+)/i);
-        const dn = numMatch ? parseInt(numMatch[1]) : devNum;
-        // Detect audio channel count from device caps if listed. decklinkaudiosrc's
-        // "channels" property is a FIXED ENUM {2, 8, 16} (0="max") — any other value
-        // is an invalid property and silently breaks the whole pipeline parse.
-        // Default 2 (decklinkaudiosrc's own default) — most embedded SDI audio is
-        // stereo; 8ch was a too-aggressive default that doesn't match every signal.
-        const chMatch  = block.match(/channels\s*=\s*\(int\)\s*(\d+)/);
-        const rawCh    = chMatch ? parseInt(chMatch[1]) : 2;
-        const audioCh  = rawCh >= 16 ? 16 : rawCh >= 8 ? 8 : 2;
-        devices.push({
-          id: `decklink-${dn}`, type: 'decklink', deviceNumber: dn, name,
-          gstSrc:      `decklinkvideosrc device-number=${dn}`,
-          gstAudioSrc: `decklinkaudiosrc device-number=${dn} channels=${audioCh}`,
-          audioChannels: audioCh,
-          keepAlive: true,
-          usedBy: _dlUsage.get(dn) || [],
-        });
-        devNum++;
-      }
-    } catch {}
+    // Ein expliziter Suchklick scannt immer (HW_DECKLINK_PRESENT ist nur ein Hinweis).
+    const dlScan = await deckLinkScanner.scan({ force: true });
+    const inputs = dlScan.devices.filter(d => d.dir === 'in');
+    for (const dn of [...new Set(inputs.map(d => d.device))]) {
+      const mine = inputs.filter(d => d.device === dn);
+      const audioCh = audioChannelEnum(mine.find(d => d.media === 'audio')?.maxChannels || 2);
+      devices.push({
+        id: `decklink-${dn}`, type: 'decklink', deviceNumber: dn, name: mine[0].name,
+        gstSrc:      `decklinkvideosrc device-number=${dn}`,
+        gstAudioSrc: `decklinkaudiosrc device-number=${dn} channels=${audioCh}`,
+        audioChannels: audioCh,
+        keepAlive: true,
+        usedBy: (_dlUsage.get(dn) || []).filter(u => u.dir === 'in'),
+      });
+    }
+    // Antwortform bleibt ein Array; Scan-Probleme kommen als Header mit.
+    if (dlScan.status !== 'ok' && dlScan.note) res.setHeader('X-DeckLink-Scan', encodeURIComponent(dlScan.note));
 
     return json(res, devices);
   }
@@ -3932,55 +3949,14 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
   // DeckLink-Ausgänge (Programm-Output) — getrennt von /api/devices (Live-Quellen),
   // damit Sinks nicht versehentlich als Source eingetragen werden können.
   if (meth === 'GET' && p === '/api/devices/sinks') {
-    if (process.env.HW_DECKLINK_PRESENT === '0') return json(res, []);
-    const { execSync } = require('child_process');
+    const dlScan = await deckLinkScanner.scan({ force: true });
+    if (dlScan.status !== 'ok' && dlScan.note) res.setHeader('X-DeckLink-Scan', encodeURIComponent(dlScan.note));
     const byDevNum = new Map();
-
-    // Parse unique "WxH@fps" strings from the caps section of a device block.
-    // framerate=30000/1001 rounds to 30; progressive and interlaced caps are both
-    // included because decklinkvideosink accepts both for the same mode string.
-    const _parseSinkVideoCaps = block => {
-      const m = block.match(/caps\s*:([\s\S]*?)(?:properties:|$)/);
-      if (!m) return [];
-      const fmts = new Set();
-      for (const line of m[1].split('\n')) {
-        const w  = line.match(/\bwidth=(\d+)/);
-        const h  = line.match(/\bheight=(\d+)/);
-        const fr = line.match(/\bframerate=(\d+)\/(\d+)/);
-        if (!w || !h || !fr) continue;
-        const fps = Math.round(parseInt(fr[1]) / parseInt(fr[2]));
-        if (fps > 0) fmts.add(`${w[1]}x${h[1]}@${fps}`);
-      }
-      return [...fmts];
-    };
-
-    // "gst-device-monitor-1.0 Video/Sink" (Klassen-Filter) liefert auf manchen
-    // Systemen/Plugin-Versionen KEINE Treffer, obwohl die unfilterte Abfrage die
-    // Karte sauber findet (gleicher Bug wie has_card() in decklink-verify.sh
-    // hatte) — deshalb hier bewusst EINMAL unfiltert scannen und die Klasse
-    // selbst aus der "class:"-Zeile parsen, statt dem CLI-Filter zu vertrauen.
-    let raw = '';
-    try { raw = execSync('gst-device-monitor-1.0 2>/dev/null', { timeout: 5000 }).toString(); } catch {}
-    let devNum = 0;
-    for (const block of raw.split(/(?=Device found:)/)) {
-      const nameMatch = block.match(/name\s*:\s*(.+)/);
-      const name = nameMatch?.[1]?.trim() || '';
-      if (!/decklink|blackmagic/i.test(name)) continue;
-      const klass = (block.match(/class\s*:\s*(.+)/)?.[1] || '').trim();
-      const numMatch = block.match(/device[.\-](?:number|path)\s*[=:]\s*(\d+)/i);
-      const dn = numMatch ? parseInt(numMatch[1]) : devNum;
-      const entry = byDevNum.get(dn) || { id: `decklink-out-${dn}`, type: 'decklink-sink', deviceNumber: dn, name };
-      if (klass.startsWith('Video/Sink')) {
-        entry.hasVideo = true;
-        entry.supportedFormats = _parseSinkVideoCaps(block);
-      }
-      if (klass.startsWith('Audio/Sink')) {
-        const chMatch = block.match(/channels\s*=\s*\(int\)\s*(\d+)/);
-        entry.hasAudio = true;
-        entry.audioChannels = chMatch ? Math.min(16, parseInt(chMatch[1])) : 8;
-      }
-      byDevNum.set(dn, entry);
-      devNum++;
+    for (const d of dlScan.devices.filter(x => x.dir === 'out')) {
+      const entry = byDevNum.get(d.device) || { id: `decklink-out-${d.device}`, type: 'decklink-sink', deviceNumber: d.device, name: d.name };
+      if (d.media === 'video') { entry.hasVideo = true; entry.supportedFormats = d.formats; }
+      else { entry.hasAudio = true; entry.audioChannels = d.maxChannels ? Math.min(16, d.maxChannels) : 8; }
+      byDevNum.set(d.device, entry);
     }
 
     const dlMode = _decklinkModeForCurrentRes();
@@ -3996,9 +3972,37 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
         : null,
       audioSink: d.hasAudio ? `decklinkaudiosink device-number=${d.deviceNumber}` : null,
       audioChannels: d.audioChannels || 8,
-      usedBy: _dlUsage.get(d.deviceNumber) || [],
+      usedBy: (_dlUsage.get(d.deviceNumber) || []).filter(u => u.dir === 'out'),
     }));
     return json(res, sinks);
+  }
+
+  // Karten-Übersicht: Anschlüsse mit Belegung, Signal, Format und Scan-Status.
+  if (meth === 'GET' && p === '/api/decklink/cards') {
+    const scan = await deckLinkScanner.scan({ force: url.searchParams.get('force') === '1' });
+    const usage = _decklinkDeviceUsage();
+    const ports = new Map();
+    for (const d of scan.devices) {
+      const key = `${d.device}-${d.dir}`;
+      if (!ports.has(key)) ports.set(key, { device: d.device, dir: d.dir, name: d.name, detected: true });
+    }
+    // Konfiguriert, aber nicht erkannt → trotzdem anzeigen (das ist der Fehlerfall).
+    for (const [dn, uses] of usage) for (const u of uses) {
+      const key = `${dn}-${u.dir}`;
+      if (!ports.has(key)) ports.set(key, { device: dn, dir: u.dir, name: null, detected: false });
+    }
+    const list = [...ports.values()].sort((a, b) => a.device - b.device || a.dir.localeCompare(b.dir)).map(port => {
+      const usedBy = (usage.get(port.device) || []).filter(u => u.dir === port.dir);
+      const live = usedBy.filter(u => u.role === 'live-source').map(u => ({
+        id: u.refId, state: master.getLiveAvailability(u.refId),
+        format: _dlSignalStatus[u.refId]?.format || null, error: _dlSignalStatus[u.refId]?.error || null,
+      }));
+      // Mehrere Video-Rollen auf demselben Anschluss = Konflikt.
+      const conflict = usedBy.filter(u => u.role === 'live-source').length > 1
+        || usedBy.filter(u => u.role === 'pgm-video' || u.role === 'extra-output').length > 1;
+      return { ...port, usedBy, live, conflict };
+    });
+    return json(res, { status: scan.status, note: scan.note, ports: list });
   }
 
   // ── Grafik API ─────────────────────────────────────────────────────────────
@@ -4236,7 +4240,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
       if (dn == null) return ls;
       // Nur ANDERE Rollen als Konflikt zeigen — die eigene live-source-Zuordnung
       // dieses Eintrags selbst ist erwartungsgemäß in der Belegungsliste enthalten.
-      const conflicts = (_dlUsage.get(dn) || []).filter(u => u.refId !== ls.id);
+      const conflicts = (_dlUsage.get(dn) || []).filter(u => u.dir === 'in' && u.refId !== ls.id);
       return conflicts.length ? { ...ls, deviceConflicts: conflicts } : ls;
     });
     return json(res, { liveSources });
@@ -4285,6 +4289,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
         ls.hasAudio = ls.hasAudio !== false;
       }
       if (!ls.gstSrc) return json(res, { error: `Quelle "${ls.id}": gstSrc oder uri erforderlich` }, 400);
+      ls.gstSrc = normalizeDecklinkSrc(ls.gstSrc);
       // Migrate old audioSources format + normalize keepAlive
       if (!ls.audioSources && ls.gstAudioSrc) {
         ls.audioSources = [{ label: 'Audio', gstSrc: ls.gstAudioSrc, channels: ls.audioChannels || 2 }];
@@ -4293,20 +4298,17 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     }
     _settings.liveSources = b.liveSources;
     masterOpts.liveSources = b.liveSources;
+    playlist.setLiveSources(b.liveSources);
+    for (const id of Object.keys(_dlSignalStatus)) {
+      if (/^live/i.test(id) && !b.liveSources.some(l => l.id === id)) delete _dlSignalStatus[id];
+    }
     saveSettings(_settings);
     _userLog(sess, 'config.save', `live-sources: ${b.liveSources.length} Einträge (${b.liveSources.map(l=>l.id).join(', ')})`);
     log(`Live-Quellen aktualisiert: ${b.liveSources.length} Einträge — Pipeline wird neu aufgebaut`, 'info', 'system');
     // Echter Rebuild: master.stop()+ensureMaster() ruft build() auf derselben Instanz
     // erneut auf, das jetzt _liveSources frisch aus masterOpts liest (siehe
     // MasterPipeline.build()) — neue Pads entstehen ohne Prozess-Neustart.
-    masterStarted = false; await master.stop();
-    // Kurze Settle-Zeit bevor neu gestartet wird: bei DeckLink-Video-Sink reißt der
-    // Rebuild ALLE Karten-Kanäle auf einmal ab (Ausgang + jede eingebettete Live-
-    // Quelle als eigener Kanal) — ohne diese Pause verliert schon der erste
-    // Start-Versuch das Rennen gegen die Treiber-Freigabe (siehe ensureMaster()-
-    // Retry-Kommentar) und man landet unnötig im Retry-Pfad.
-    if (/decklinkvideosink/.test(masterOpts.videoSink || '')) await new Promise(r => setTimeout(r, 800));
-    const ok = await ensureMaster();
+    const ok = await restartMaster();
     broadcast('state', getState());
     return json(res, ok
       ? { ok: true, note: 'Pipeline neu aufgebaut' }
@@ -4327,9 +4329,7 @@ a{color:#5aabff;text-decoration:none}a:hover{text-decoration:underline}
     broadcast('decklink-signal', _dlSignalStatus);
     _userLog(sess, 'live-source.retry', id);
     log(`Live-Quelle "${id}": Retry angefordert — Pipeline wird neu aufgebaut`, 'info', 'system');
-    masterStarted = false; await master.stop();
-    if (/decklinkvideosink/.test(masterOpts.videoSink || '')) await new Promise(r => setTimeout(r, 800));
-    const ok = await ensureMaster();
+    const ok = await restartMaster();
     broadcast('state', getState());
     return json(res, ok
       ? { ok: true, note: 'Pipeline neu aufgebaut' }
@@ -4669,12 +4669,8 @@ setInterval(()=>broadcast('perf',getPerf()),1000);
 
 // Master-Watchdog: alle 10s prüfen ob Pipeline noch läuft
 // Master pipeline watchdog: auto-restart if pipeline stopped unexpectedly
-setInterval(async () => {
-  if (!masterStarted || _ensureMasterInflight) return;
-  if (master.running) return;
-  log('⚠ Master-Pipeline nicht aktiv — Auto-Restart', 'warn', 'master');
-  try { await ensureMaster(); }
-  catch(e) { log(`Master-Restart fehlgeschlagen: ${e.message}`, 'error', 'master'); }
+setInterval(() => {
+  masterLifecycle.watchdog().catch(e => log(`Master-Restart fehlgeschlagen: ${e.message}`, 'error', 'master'));
 }, 10000);
 
 // Playlist stall watchdog: detect if playlist is running but position doesn't advance

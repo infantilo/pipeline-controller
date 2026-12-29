@@ -1015,7 +1015,7 @@ sudo journalctl -u pipeline-controller -f   <span class="comment"># Logs verfolg
 </table>
 
 <h3>DeckLink-Ausgang</h3>
-<p>Geräte per <strong>🔍</strong>-Button suchen (nutzt denselben Discovery-Mechanismus wie der Haupt-Programmausgang, <code>/api/devices/sinks</code>). <code>decklinkvideosink</code> ist modusgebunden — feste Auflösung/Framerate je Modus, kein freies <code>width</code>/<code>height</code>. Nur <strong>progressive</strong> Modi werden angeboten:</p>
+<p>Geräte per <strong>🔍</strong>-Button suchen (nutzt denselben Discovery-Mechanismus wie der Haupt-Programmausgang, <code>/api/devices/sinks</code>). <code>decklinkvideosink</code> ist modusgebunden — feste Auflösung/Framerate je Modus, kein freies <code>width</code>/<code>height</code>. Progressive Modi:</p>
 <table>
   <tr><th>Modus</th><th>Auflösung</th><th>Framerate</th></tr>
   <tr><td><code>pal-p</code></td><td>720×576</td><td>50p</td></tr>
@@ -1026,7 +1026,7 @@ sudo journalctl -u pipeline-controller -f   <span class="comment"># Logs verfolg
   <tr><td><code>1080p50</code></td><td>1920×1080</td><td>50p</td></tr>
 </table>
 <div class="callout callout-info">
-  Interlaced Modi (<code>ntsc</code>, <code>pal</code>, <code>1080i50</code>, …) sind bewusst nicht angeboten: <code>decklinkvideosink</code> verlangt dafür je Modus exakte <code>pixel-aspect-ratio</code>/Format-Kombinationen, die nicht pauschal robust zu treffen sind. Für klassische interlaced-SDI-Ausgabe wird stattdessen der Haupt-Programmausgang (Einstellungen → Video, eigene Auto-Detect-Logik) verwendet.
+  Neben den progressiven Modi stehen auch die interlaced Modi aus <code>lib/InterlaceChain.js</code> (z. B. <code>1080i50</code>) zur Verfügung; die passenden Caps setzt der Server selbst.
 </div>
 
 <h3>API</h3>
@@ -1860,6 +1860,13 @@ GET /api/grafik/status</code></pre>
   <li>Domain eingeben (Vorbelegt aus Einstellungen) → <strong>Feeds laden</strong></li>
   <li>Feed aus der Inline-Liste wählen — URI und ID werden automatisch gesetzt</li>
 </ol>
+<h3>DeckLink: Erkennung und Fehlerverhalten</h3>
+<ul>
+  <li><strong>🎛 DeckLink-Karten prüfen</strong> (Einstellungen → Live-Quellen) zeigt je Anschluss Belegung, Signal, Format, Doppelbelegungen und den Grund, falls die Gerätesuche scheitert.</li>
+  <li>Lässt sich eine eingebettete Eingangsquelle beim Master-Start nicht öffnen, wird sie als <em>defekt</em> markiert und durch Schwarz ersetzt. Der Playout startet trotzdem; Wiederversuch per Knopf in der UI.</li>
+  <li><em>Defekt</em> oder <em>kein Signal</em> sperrt den manuellen Cut (UI, Shortcut, Stream Deck, API). In der Playlist zählt die Quelle wie eine fehlende Datei (Überspringen bzw. Idle).</li>
+  <li>Ein manueller Master-Stop bleibt bestehen. Nach einem Startfehler wird automatisch nach 30 s, 1, 2 und dann alle 5 Minuten erneut versucht.</li>
+</ul>
 <p>Weitere Quell-Typen: <strong>DeckLink/SDI</strong> (automatische Geräte-Erkennung), <strong>Netzwerk</strong> (RTSP/SRT/UDP mit Auto-Hint), <strong>Manuell</strong> (freier GStreamer-Pipeline-String).</p>
 <p>Verfügbare MXL-Feeds lassen sich auch direkt abfragen:</p>
 <pre><code>GET /api/mxl/flows?domain=/dev/shm/mxl</code></pre>
