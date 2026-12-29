@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Node ${{ matrix.node }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [18, 22, 24]
+    env:
+      # Die Tests und der Smoke-Test brauchen kein Chromium.
+      PUPPETEER_SKIP_DOWNLOAD: "1"
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: ${{ matrix.node }}
+
+      - name: Install GStreamer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgstreamer1.0-dev libgstreamer-plugins-base1.0-dev \
+            gstreamer1.0-tools gstreamer1.0-plugins-base \
+            gstreamer1.0-plugins-good gstreamer1.0-plugins-bad
+
+      # Kein package-lock.json im Repo, daher "install" statt "ci".
+      - name: Install dependencies
+        run: npm install --no-audit --no-fund
+
+      - name: Syntax check
+        run: |
+          status=0
+          for f in $(git ls-files '*.js' ':!templates/'); do
+            node --check "$f" || status=1
+          done
+          for f in $(git ls-files '*.sh'); do
+            bash -n "$f" || status=1
+          done
+          exit $status
+
+      - name: Tests
+        run: npm test
+
+      - name: Server smoke test
+        run: |
+          node server.js > server.log 2>&1 &
+          pid=$!
+          ok=0
+          for i in $(seq 1 30); do
+            sleep 1
+            if curl -fsS http://localhost:3000/api/state > /dev/null; then ok=1; break; fi
+          done
+          sleep 3
+          kill -0 $pid || ok=0
+          cat server.log
+          kill $pid || true
+          [ "$ok" = 1 ]
